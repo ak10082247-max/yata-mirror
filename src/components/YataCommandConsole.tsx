@@ -1,12 +1,14 @@
 "use client";
 import {useEffect,useEffectEvent,useRef,useState} from "react";
 import {Camera,Copy,Power,Radio,ScanLine,Shield,SwitchCamera,AudioLines} from "lucide-react";
-import {FriendlyStack,BaselineControl,DoorSensitivity,DoorRadar,watchNavigation,openReconStream,flipCamera,microphoneSettings,createScope,
+import {DemoControls,FriendlyStack,BaselineControl,DoorSensitivity,DoorRadar,watchNavigation,openReconStream,flipCamera,microphoneSettings,createScope,
   startDoorCapture,captureMs,wavDataUrl,type DoorResult,type Facing,type Navigation} from "./YataReconHUD";
 import {measure,rate,burstOffsetsMs,chirpMs,sonarBand,type FriendlyStackCount,RoomReferences,BaselineCalibrator,UltrasonicBioSonar} from "@/lib/yataAcousticEngine";
 
 type Baseline=ReturnType<BaselineCalibrator["finish"]>;
 type Report={
+  sample?:boolean;
+  retryAt?:number|null;
   behindDoorBioScan:DoorResult;
   silentResponderDispatchPacket:{friendlyStackCount:FriendlyStackCount,timestamp:string,fix:Navigation["fix"],cardinal:string|null};
   warning?:string;
@@ -15,11 +17,14 @@ type Session={
   stream:MediaStream,ctx:AudioContext,sonar:UltrasonicBioSonar,scope:ReturnType<typeof createScope>,
   timer:number,quickLock:()=>void,recalibrate:(count:FriendlyStackCount)=>void,record:()=>Promise<Float32Array>,finishAudio:()=>void
 };
-async function requestFusion(payload:object,signal:AbortSignal):Promise<Report>{
-    const body=JSON.stringify(payload);
-    if(new Blob([body]).size>4000000)throw Error("Scan exceeds 4 MB. Try a shorter recording.");
+async function requestFusion(payload:object|null,signal:AbortSignal,apiKey=""):Promise<Report>{
+    const body=payload?JSON.stringify(payload):undefined;
+    if(body&&new Blob([body]).size>4000000)throw Error("Scan exceeds 4 MB. Try a shorter recording.");
+    const headers=new Headers();
+    if(body)headers.set("Content-Type","application/json");
+    if(body&&apiKey)headers.set("Authorization","Bearer "+apiKey);
     const res=await fetch("/api/yata-fusion",{
-      signal,method:"POST",headers:{"Content-Type":"application/json"},
+      signal,method:body?"POST":"GET",headers,redirect:"error",cache:"no-store",
       body
     });
     const data=await res.json().catch(()=>null);
@@ -44,6 +49,14 @@ export default function DoorConsole(){
  const [baseline,setBaseline]=useState<Baseline>(),[seconds,setSeconds]=useState(3);
  const needsCalibration=!!baseline&&baseline.friendlyStackCount!==friendlyStackCount;
  const [report,setReport]=useState<Report>(),[copied,setCopied]=useState(false);
+ const [apiKey,setApiKey]=useState(""),[sampleHeading,setSampleHeading]=useState(201);
+ const [retryAt,setRetryAt]=useState<number|null>(null);
+ const capped=retryAt!==null&&!apiKey.trim();
+ useEffect(()=>{
+   if(!retryAt)return;
+   const timer=window.setTimeout(()=>setRetryAt(null),Math.max(0,retryAt-Date.now()));
+   return ()=>window.clearTimeout(timer);
+ },[retryAt]);
  const result=report?.behindDoorBioScan,packet=report?.silentResponderDispatchPacket;
  const scanning=busy==="Capturing"||busy==="Decoding";
 
@@ -164,9 +177,29 @@ export default function DoorConsole(){
    finally{setBusy("")}
  }
 
+ function showReport(data:Report){
+   if(data.retryAt)setRetryAt(data.retryAt);
+   if(data.sample)setSampleHeading(data.behindDoorBioScan.targetBearingDeg??201);
+   setScore(data.behindDoorBioScan.behindDoorPresenceScore??0);
+   setReport(data);setCopied(false);warn(data.warning??"");
+ }
+
+ async function sample(){
+   if(busy||pending.current)return;
+   const controller=new AbortController();
+   pending.current=controller;
+   setBusy("Loading sample");
+   try{
+     const data=await requestFusion(null,controller.signal);
+     if(!controller.signal.aborted)showReport(data);
+   }catch{
+     if(!controller.signal.aborted)warn("Sample unavailable. Try again.");
+   }finally{pending.current=null;setBusy("")}
+ }
+
  async function ping(){
    const live=session.current,camera=video.current,nav=navigation.current;
-   if(!live||!baseline||needsCalibration||!camera||!nav||pending.current||busy)return;
+   if(!live||!baseline||needsCalibration||!camera||!nav||pending.current||busy||capped)return;
    const controller=new AbortController();
    pending.current=controller;
    setBusy("Capturing");setScore(0);warn("");setReport(undefined);setCopied(false);
@@ -210,8 +243,8 @@ export default function DoorConsole(){
          microphone:microphoneSettings(live.stream),sampleRate:rate,
          ping:{fired:true,bandHz:sonarBand(true),chirpMs,burstOffsetsMs,recordedSamples:samples.length},
          durationMs:media.durationMs,frameOffsetsMs:media.frameOffsetsMs}
-     },controller.signal);
-     if(!controller.signal.aborted){setScore(data.behindDoorBioScan.behindDoorPresenceScore??0);setReport(data);warn(data.warning??"")}
+     },controller.signal,apiKey.trim());
+     if(!controller.signal.aborted)showReport(data);
    }catch(e){
      if(!controller.signal.aborted)warn(e instanceof Error?e.message:"Scan failed");
    }finally{
@@ -241,11 +274,12 @@ export default function DoorConsole(){
            <b>{busy==="Capturing"?"REC / 3 s":facing==="user"?"FRONT":"REAR"}</b>}
        </div>
        <div className="action">
-         <button className="primary" disabled={!!busy||active&&(!baseline||needsCalibration)} onClick={active?ping:start}>
+         <button className="primary" disabled={!!busy||capped||active&&(!baseline||needsCalibration)} onClick={active?ping:start}>
            {active?<Radio/>:<Power/>}
            {busy?busy==="Decoding"?"Decoding with Astra...":busy+"...":active?"Ping & Decode Door":"Activate sensors"}
          </button>
          <small>Three audible chirps. Start at low volume. Each ping sends video, audio, FFT and available GPS to OpenAI.</small>
+         <DemoControls apiKey={apiKey} onKey={setApiKey} onSample={sample} disabled={!!busy} capped={capped}/>
        </div>
        <h2><AudioLines/>Echo spectrum
          <small className="push">{baseline?"LOCKED "+Math.round(baseline.floor)+" dBFS":"48 kHz"}</small>
@@ -258,16 +292,17 @@ export default function DoorConsole(){
          }}/>
          {active&&baseline&&<BaselineControl locked disabled={!!busy} onClick={()=>session.current?.recalibrate(friendlyStackCount)}/>}
          {needsCalibration&&<small role="status">Stack changed. {active?"Recalibrate with everyone in position.":"Activate sensors and recalibrate."}</small>}
-         {active&&!needsCalibration&&<small>Echo score {behindDoorPresenceScore}/100</small>}
+         {active&&!needsCalibration&&!report?.sample&&<small>Echo score {behindDoorPresenceScore}/100</small>}
        </div>
        <DoorSensitivity value={sensitivity} onChange={setSensitivity} disabled={!!busy}/>
        <canvas ref={canvas} width={660} height={204} hidden={!active} className="scope" aria-label="Live FFT and echo impulse"/>
        {!active&&<div className="standby gridbg">95 Hz &ndash; 1.8 kHz / 3 &times; 45 ms</div>}
      </section>
-     <DoorRadar result={result} heading={reading?.headingDeg??null} scanning={scanning}/>
+     <DoorRadar result={result} heading={report?.sample?sampleHeading:reading?.headingDeg??null}
+       sample={report?.sample} onHeading={setSampleHeading} scanning={scanning}/>
    </div>
    <section className="dispatch">
-     <h2>Silent Responder Dispatch <small>UNSENT</small>
+     <h2>Silent Responder Dispatch <small>{report?.sample?"SAMPLE · DO NOT SEND":"UNSENT"}</small>
        <button className="push" disabled={!packet} onClick={async()=>{
          try{await navigator.clipboard.writeText(JSON.stringify(packet,null,2));setCopied(true)}
          catch{warn("Clipboard unavailable.")}

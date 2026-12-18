@@ -351,13 +351,37 @@ export type DoorResult={
   markerLabel:string|null;
 };
 
-export function DoorRadar({result,heading,scanning}:{result?:DoorResult,heading:number|null,scanning:boolean}){
+export function DemoControls({apiKey,onKey,onSample,disabled,capped}:{
+  apiKey:string,onKey:(value:string)=>void,onSample:()=>void,disabled:boolean,capped:boolean
+}){
+  return <div style={{marginTop:12}}>
+    <div style={{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}>
+      <button disabled={disabled} onClick={onSample}>View Sample Scan</button>
+      <label style={{fontSize:12,flex:"1 1 165px"}}>Use Own API Key (BYOK)
+        <input type="password" autoComplete="off" spellCheck={false} autoCapitalize="none"
+          placeholder="sk-… (optional)" disabled={disabled} value={apiKey} onChange={e=>onKey(e.target.value)}
+          style={{display:"block",width:"100%",marginTop:4,padding:8,color:"inherit",background:"#08131c",border:"1px solid #2f4859",borderRadius:6}}/>
+      </label>
+      {apiKey&&<button disabled={disabled} onClick={()=>onKey("")}>Clear key</button>}
+    </div>
+    <small>{apiKey.trim()?"Live scans use your key through this server and bill your OpenAI account. Key held in page memory only.":
+      capped?"Public limit reached. Enter a key for live scans.":"3 public pings per IP every 24 hours. The simulated sample uses no credits."}</small>
+  </div>
+}
+
+export function DoorRadar({result,heading,scanning,sample=false,onHeading}:{
+  result?:DoorResult,heading:number|null,scanning:boolean,sample?:boolean,onHeading?:(value:number)=>void
+}){
   const bearing=result?.targetBearingDeg;
   const guidance=bearing==null?null:bearingGuidance(bearing,heading);
   const bio=result?.presenceStatus==="LIVING_PRESENCE_DETECTED"||result?.presenceStatus==="LIVING_STATIONARY_CIVILIAN";
   const delta=bearing!=null&&heading!=null?heading-bearing:0;
   return <section className="radar">
-    <h2>Door radar <small className="push">{heading==null?"COMPASS OFF":wrap(heading)+"\u00b0 "+cardinal(heading)}</small></h2>
+    <h2>{sample?"Sample radar":"Door radar"} <small className="push">{heading==null?"COMPASS OFF":wrap(heading)+"\u00b0 "+cardinal(heading)}</small></h2>
+    {sample&&<label style={{display:"grid",padding:"8px 16px",gap:6}}>
+      <small>Simulated heading · slide to turn</small>
+      <input type="range" min={0} max={359} value={heading??0} onChange={e=>onHeading?.(e.target.valueAsNumber)}/>
+    </label>}
     <div className={"guidance"+(guidance?.aligned?" aligned":"")} role="status">
       {guidance?.text??(scanning?"SAMPLING DOOR ECHOES":result?"BEARING UNAVAILABLE":"FACE THE DOOR AND HOLD STILL")}
     </div>

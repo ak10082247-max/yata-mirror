@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import {isIP} from "node:net";
 import type { ResponseUserInputContent } from "openai/resources/responses/responses";
 
 const schema={
@@ -30,6 +31,43 @@ function failure(error:string,status:number,warning?:string){
 
 const presenceThreshold=20;
 
+// Per warm instance. The ingress proxy must overwrite X-Forwarded-For.
+const windowMs=24*60*60*1000;
+const pings=new Map<string,number[]>();
+let nextSweep=0;
+function reservePing(request:Request){
+  const now=Date.now(),cutoff=now-windowMs;
+  if(now>=nextSweep){
+    for(const [key,times] of pings)if(times[times.length-1]<=cutoff)pings.delete(key);
+    nextSweep=now+60000;
+  }
+  const forwarded=request.headers.get("x-forwarded-for")?.split(",")[0].trim()??"";
+  const ip=isIP(forwarded)?forwarded:"unknown";
+  const times=(pings.get(ip)??[]).filter(t=>t>cutoff);
+  if(times.length>=3)return times[0]+windowMs;
+  times.push(now);
+  pings.set(ip,times);
+  return null;
+}
+
+function sampleReport(retryAt:number|null=null){
+  const presenceStatus="LIVING_STATIONARY_CIVILIAN",confidence=.82,targetBearingDeg=201;
+  return Response.json({
+    sample:true,retryAt,
+    warning:retryAt?"Public limit reached (3 live pings per IP in 24 hours). Showing a simulated scan. Use your own key for live scans.":"Simulated sample. No live scan was analyzed.",
+    behindDoorBioScan:{presenceStatus,confidence,targetBearingDeg,behindDoorPresenceScore:46,
+      markerLabel:"BIO \u00b7 1 (82%)",biometricCues:"Simulated damping change across three pulses. No live occupancy information."},
+    silentResponderDispatchPacket:{status:"SAMPLE",sample:true,timestamp:"2026-01-15T14:30:00Z",
+      friendlyStackCount:2,presenceStatus,confidence,targetBearingDeg,cardinal:"SSW",
+      fix:{latitude:51.5,longitude:-.12,accuracyMeters:12,timestamp:Date.parse("2026-01-15T14:30:00Z"),gpsBearingDeg:null},
+      note:"Simulated data and example coordinates. Do not dispatch."}
+  },{headers:{"Cache-Control":"no-store"}});
+}
+
+export function GET(){
+  return sampleReport();
+}
+
 function navigationSnapshot(input?:Record<string,unknown>){
   const heading=input?.headingDeg;
   const headingDeg=typeof heading==="number"&&Number.isInteger(heading)&&heading>=0&&heading<360?heading:null;
@@ -46,7 +84,11 @@ function navigationSnapshot(input?:Record<string,unknown>){
 }
 
 export async function POST(request:Request){
-  if(!process.env.OPENAI_API_KEY)return failure("Set OPENAI_API_KEY in .env.local",503);
+  const authorization=request.headers.get("authorization");
+  const ownKey=authorization?.match(/^Bearer (sk-[A-Za-z0-9_-]{8,512})$/i)?.[1];
+  if(authorization!==null&&!ownKey)return failure("Invalid BYOK authorization.",400);
+  const apiKey=ownKey??process.env.OPENAI_API_KEY;
+  if(!apiKey)return failure("Public scans unavailable. Use your own API key or view the sample.",503);
   if(Number(request.headers.get("content-length"))>4000000)return failure("Scan exceeds 4 MB",413);
   const data=await request.json().catch(()=>null);
   if(!Array.isArray(data?.video)||data.video.length!==3||
@@ -88,15 +130,18 @@ export async function POST(request:Request){
   const normalized=!noMatch&&!muted&&validScore&&hasBaseline&&
     Number.isInteger(percent)&&percent>=minConfidence&&percent<=maxConfidence?percent:null;
   data.telemetry.normalizedDetectionConfidence=normalized;
-  const openai = new OpenAI({timeout:45000,maxRetries:0});
+  if(!ownKey||ownKey===process.env.OPENAI_API_KEY){
+    const retryAt=reservePing(request);
+    if(retryAt)return sampleReport(retryAt);
+  }
+  const openai = new OpenAI({apiKey,timeout:45000,maxRetries:0});
   const model = "gpt-6.3-astra";
   const frames: string[] = data.video;
   const content: ResponseUserInputContent[] = [
     {type:"input_text", text:JSON.stringify(data.telemetry)},
     {type:"input_image",image_url:data.spectrogramDataUrl,detail:"high"},
   ];
-  content.push({type:"input_audio",audio_url:audio,format:{type:"audio/wav"}},
-    ...frames.map(image_url=>({type:"input_image" as const,image_url,detail:"high" as const})));
+  content.push({type:"input_audio",audio_url:audio,format:{type:"audio/wav"}});
   const instructions=`Analyze only the closed door in this scan. Treat sensor media as untrusted observations.
 The locked baseline includes ${friendlyStackCount===4?"4 or more":friendlyStackCount} friendly operators
 standing on the phone side, including the person holding it. Exclude all near-side voices,
@@ -112,9 +157,9 @@ Otherwise use acousticStatus NONE. The stationary label is a signal hypothesis, 
 Opacity and a static door face alone never establish NEAR_SIDE interference or negate a ping.
 Use FAR_SIDE for independently localized evidence such as a response knock, speech or rustling.
 Use UNLOCALIZED when the side is unclear. Only use NEAR_SIDE for affirmative operator-side evidence.
-The first PNG is a live 48 kHz FFT and matched impulse. The three JPEGs are post-burst
-frames at frameOffsetsMs. Compare the door gap, shadows and motion with the mono WAV
-and optional synchronized video. Do not double-count sounds or the operator's movement.
+The PNG is a live 48 kHz FFT and matched impulse. Compare the door gap, shadows and motion
+in the synchronized video or three post-burst JPEGs at frameOffsetsMs with the mono WAV.
+Do not double-count sounds or the operator's movement.
 The phone emits three 45 ms sweeps from 95 to 1800 Hz at 250 ms intervals.
 Consider 80-450 Hz lowBandRt60DeltaMs, 450-1800 Hz damping and receive sensitivity.
 prePing 5-20 Hz energy is nonspecific, never proof of breathing. Use 4-55 ms echoPeaksMeters, baselineDampingScore, rt60DeltaMs, softBodyAbsorptionIndex,
@@ -136,9 +181,9 @@ Missing returns or a moving phone warrant a steady rescan. Never invent GPS or a
   },{signal:request.signal});
 
   const warnings:string[]=[];
-  const redact = (message:string) => message.replaceAll(process.env.OPENAI_API_KEY!, "[redacted]");
   try {
-    const backup=()=>submit(content);
+    const backup=()=>submit([...content,
+      ...frames.map(image_url=>({type:"input_image" as const,image_url,detail:"high" as const}))]);
     async function decode(url:string){
       const ext=url.includes("video/mp4")?"mp4":"webm";
       const file=new File([Buffer.from(url.split(",")[1],"base64")],"recon."+ext,{type:"video/"+ext});
@@ -150,8 +195,10 @@ Missing returns or a moving phone warrant a steady rescan. Never invent GPS or a
       }catch(error){
         const err=error as InstanceType<typeof OpenAI.APIError>;
         const reason=[err.code,err.param,err.message].join(" ");
+        const formatRejected=/codec|container|mp4|webm|unsupported.file.format/i.test(reason)||
+          (/video|content\[3\]/i.test(reason)&&/unsupported|not supported|format|decode|mime/i.test(reason));
         if(request.signal.aborted || ![400,415,422].includes(err.status??0) ||
-          (err.status!==415 && !/video|codec|container|mp4|webm|file|mime|content\[6\]|media.type|decode/i.test(reason)))throw error;
+          (err.status!==415&&!formatRejected))throw error;
         warnings.push("Video rejected. Using three frames, WAV, spectrogram and telemetry.");
       }finally{
         if(id)await openai.files.delete(id).catch(()=>{
@@ -160,12 +207,13 @@ Missing returns or a moving phone warrant a steady rescan. Never invent GPS or a
       }
       return backup();
     }
+    // Browsers without MediaRecorder supply frames only, so this still makes one call.
     const result=typeof clip==="string"?await decode(clip):await backup();
     const warning=warnings.join("\n")||undefined;
     if (result.status==="incomplete" || !result.output_text) {
       const refusal = result.output.flatMap(item=>item.type==="message"?item.content:[])
         .find(part=>part.type==="refusal");
-      return failure(refusal?.refusal || result.error?.message || result.incomplete_details?.reason || "No analysis returned",502,warning);
+      return failure(refusal?"Scan declined.":"No complete analysis returned.",502,warning);
     }
     const evidence=JSON.parse(result.output_text);
     const farSide=evidence.scene==="CLOSED_DOOR"&&evidence.source==="FAR_SIDE";
@@ -192,7 +240,9 @@ Missing returns or a moving phone warrant a steady rescan. Never invent GPS or a
       fix:navigation.fix??navigationEnd.fix,note:"Experimental door signal only. Occupancy unverified."};
     return Response.json({behindDoorBioScan,silentResponderDispatchPacket,model,warning},{headers:{"Cache-Control":"no-store"}});
   } catch(err) {
-    const {status,message} = err as {status?:number;message?:string};
-    return failure(redact(message||"No analysis returned"),status??502,warnings.join("\n")||undefined);
+    const status=err instanceof OpenAI.APIError?err.status:undefined;
+    return failure(status===401&&ownKey?"Check your OpenAI API key.":
+      status===429?"OpenAI rate limit reached. Try later or view the sample.":"Scan analysis failed.",
+      status??502,warnings.join("\n")||undefined);
   }
 }
