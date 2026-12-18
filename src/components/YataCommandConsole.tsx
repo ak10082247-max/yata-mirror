@@ -314,7 +314,6 @@ export default function DoorConsole(){
        "A GPS-stamped draft appears after a scan. Nothing is sent to emergency services."}</p>
    </section>
    <footer>Prototype / Sound can travel through door gaps. Materials, furniture and phone motion can mimic a return.
-     BIO counts signals. Confidence measures acoustic or visual evidence. Neither result verifies occupancy or safety.
-     Post-hackathon plans include pre-loaded CAD blueprints and clip-on UWB/mmWave radar.</footer>
+     BIO counts signals. Confidence measures acoustic or visual evidence. Neither result verifies occupancy or safety.</footer>
  </main>
 }
