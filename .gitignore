@@ -23,6 +23,19 @@
 # misc
 .DS_Store
 *.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+id_ecdsa
+credentials*.json
+service-account*.json
+secrets.*
+.npmrc
+.netrc
 
 # debug
 npm-debug.log*
@@ -30,7 +43,7 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# local environment and secrets
 .env*
 
 # vercel
